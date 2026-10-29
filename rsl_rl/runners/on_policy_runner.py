@@ -86,6 +86,9 @@ class OnPolicyRunner:
         start_it = 0 if self.current_learning_iteration is None else self.current_learning_iteration + 1
         total_it = start_it + num_learning_iterations
         check_for_nan = self.cfg.get("check_for_nan", True)
+        release_cuda_cache = (
+            self.cfg.get("release_cuda_cache_after_update", False) and torch.device(self.device).type == "cuda"
+        )
         try:
             for it in range(start_it, total_it):
                 start = time.time()
@@ -121,6 +124,10 @@ class OnPolicyRunner:
 
                 # Update policy
                 loss_dict, stats_dict = self.alg.update()
+                if release_cuda_cache:
+                    # Return unused training memory to other CUDA allocators before the next rollout.
+                    with torch.cuda.device(self.device):
+                        torch.cuda.empty_cache()
 
                 stop = time.time()
                 learn_time = stop - start
