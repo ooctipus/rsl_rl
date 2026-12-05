@@ -287,24 +287,25 @@ def resolve_obs_groups(
     return obs_groups
 
 
+@torch.compile
+def _nan_flags(tensors: list[torch.Tensor]) -> torch.Tensor:
+    return torch.stack([torch.isnan(tensor).any() for tensor in tensors])
+
+
 def check_nan(obs: TensorDict, rewards: torch.Tensor, dones: torch.Tensor) -> None:
-    """Raise ``ValueError`` if any environment output contains NaN."""
-    for key, tensor in obs.items():
-        if torch.isnan(tensor).any():
-            raise ValueError(
-                f"The observation group '{key}' returned by the environment contains NaN values. This usually indicates"
-                " a bug in the environment's step() or reset() function."
-            )
-    if torch.isnan(rewards).any():
-        raise ValueError(
-            "The rewards returned by the environment contain NaN values. This usually indicates a bug in the"
-            " environment's reward computation."
+    """Raise ``ValueError`` if any environment output contains NaN, synchronizing once."""
+    keys, tensors = list(obs.keys()), list(obs.values())
+    tensors.extend((rewards, dones))
+    flags = _nan_flags(tensors) if rewards.is_cuda else torch.stack([torch.isnan(tensor).any() for tensor in tensors])
+    for index, invalid in enumerate(flags.tolist()):
+        if not invalid:
+            continue
+        source = (
+            f"observation group '{keys[index]}'"
+            if index < len(keys)
+            else ("rewards" if index == len(keys) else "dones")
         )
-    if torch.isnan(dones).any():
-        raise ValueError(
-            "The dones returned by the environment contain NaN values. This usually indicates a bug in the"
-            " environment's termination logic."
-        )
+        raise ValueError(f"The {source} returned by the environment contains NaN values.")
 
 
 def compile_model(model: torch.nn.Module, mode: str | None = None) -> torch.nn.Module:
