@@ -56,8 +56,7 @@ class EmpiricalNormalization(nn.Module):
             return
 
         count_x = torch.tensor(x.shape[0], dtype=self.count.dtype, device=self.count.device)  # type: ignore
-        var_x = torch.var(x, dim=0, unbiased=False, keepdim=True)
-        mean_x = torch.mean(x, dim=0, keepdim=True)
+        var_x, mean_x = torch.var_mean(x, dim=0, unbiased=False, keepdim=True)
 
         if torch.distributed.is_initialized():
             # Compute the global mean first, then combine the local variances around that mean
