@@ -208,6 +208,88 @@ class PPO:
         if not self.normalize_advantage_per_mini_batch and st.advantages.numel() > 1:
             st.advantages = (st.advantages - st.advantages.mean()) / (st.advantages.std() + 1e-8)
 
+    def _compute_loss(
+        self, batch: RolloutStorage.Batch, original_batch_size: int
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        dict[str, torch.Tensor],
+        torch.Tensor | None,
+    ]:
+        """Compute the differentiable minibatch objective as one operation."""
+        # Optionally use mixed precision for the forward pass and loss computation
+        with torch.amp.autocast(  # type: ignore
+            device_type=torch.device(self.device).type, enabled=self.use_mixed_precision, dtype=torch.bfloat16
+        ):
+            # Recompute actions log prob and entropy for current batch of transitions
+            # Note: We need to do this because we updated the policy with new parameters
+            encoded_obs = (
+                self.observation_encoder(batch.observations) if self.observation_encoder else batch.observations
+            )
+            self.actor(
+                encoded_obs,
+                masks=batch.masks,
+                hidden_state=batch.hidden_states[0],
+                stochastic_output=True,
+            )
+            actions_log_prob = self.actor.get_output_log_prob(batch.actions)  # type: ignore
+            values = self.critic(encoded_obs, masks=batch.masks, hidden_state=batch.hidden_states[1])
+            # Note: We only keep the following tensors for the original samples in case of symmetry augmentation
+            distribution_params = tuple(p[:original_batch_size] for p in self.actor.output_distribution_params)
+            entropy = self.actor.output_entropy[:original_batch_size]
+
+            kl_mean = None
+            if self.desired_kl is not None and self.schedule == "adaptive":
+                with torch.no_grad():
+                    kl_mean = self.actor.get_kl_divergence(batch.old_distribution_params, distribution_params).mean()  # type: ignore
+
+            # Surrogate loss
+            ratio = torch.exp(actions_log_prob - batch.old_actions_log_prob.squeeze(-1))  # type: ignore
+            surrogate = -batch.advantages.squeeze(-1) * ratio  # type: ignore
+            surrogate_clipped = -batch.advantages.squeeze(-1) * torch.clamp(  # type: ignore
+                ratio, 1.0 - self.clip_param, 1.0 + self.clip_param
+            )
+            surrogate_loss = torch.max(surrogate, surrogate_clipped).mean()
+
+            # Value function loss
+            if self.use_clipped_value_loss:
+                value_clipped = batch.values + (values - batch.values).clamp(-self.clip_param, self.clip_param)
+                value_losses = (values - batch.returns).pow(2)
+                value_losses_clipped = (value_clipped - batch.returns).pow(2)
+                value_loss = torch.max(value_losses, value_losses_clipped).mean()
+            else:
+                value_loss = (batch.returns - values).pow(2).mean()
+
+            # Entropy loss
+            entropy_loss = -entropy.mean()
+
+            loss = surrogate_loss + self.value_loss_coef * value_loss + self.entropy_coef * entropy_loss
+            auxiliary_losses = (
+                self.auxiliary_loss_fn(encoded_obs[:original_batch_size]) if self.auxiliary_loss_fn else {}
+            )
+            for auxiliary_loss in auxiliary_losses.values():
+                loss = loss + auxiliary_loss
+
+            # RND loss
+            rnd_loss = (
+                self.rnd.compute_loss(batch.observations[:original_batch_size], batch.masks)  # type: ignore
+                if self.rnd
+                else None
+            )
+
+            # Symmetry loss
+            symmetry_loss = None
+            if self.symmetry:
+                symmetry_loss = self.symmetry.compute_loss(self.actor, batch, original_batch_size)
+                if self.symmetry.use_mirror_loss:
+                    loss = loss + self.symmetry.mirror_loss_coeff * symmetry_loss
+
+        return loss, value_loss, surrogate_loss, entropy_loss, rnd_loss, symmetry_loss, auxiliary_losses, kl_mean
+
     def update(self) -> tuple[dict[str, float], dict[str, float]]:
         """Run optimization epochs over stored batches and return mean losses and statistics."""
         mean_value_loss = 0
@@ -238,94 +320,32 @@ class PPO:
             if self.symmetry:
                 self.symmetry.augment_batch(batch, original_batch_size)
 
-            # Optionally use mixed precision for the forward pass and loss computation
-            with torch.amp.autocast(  # type: ignore
-                device_type=torch.device(self.device).type, enabled=self.use_mixed_precision, dtype=torch.bfloat16
-            ):
-                # Recompute actions log prob and entropy for current batch of transitions
-                # Note: We need to do this because we updated the policy with new parameters
-                encoded_obs = (
-                    self.observation_encoder(batch.observations) if self.observation_encoder else batch.observations
-                )
-                self.actor(
-                    encoded_obs,
-                    masks=batch.masks,
-                    hidden_state=batch.hidden_states[0],
-                    stochastic_output=True,
-                )
-                actions_log_prob = self.actor.get_output_log_prob(batch.actions)  # type: ignore
-                values = self.critic(encoded_obs, masks=batch.masks, hidden_state=batch.hidden_states[1])
-                # Note: We only keep the following tensors for the original samples in case of symmetry augmentation
-                distribution_params = tuple(p[:original_batch_size] for p in self.actor.output_distribution_params)
-                entropy = self.actor.output_entropy[:original_batch_size]
+            loss, value_loss, surrogate_loss, entropy_loss, rnd_loss, symmetry_loss, auxiliary_losses, kl_mean = (
+                self._compute_loss(batch, original_batch_size)
+            )
+            if kl_mean is not None:
+                # Reduce the KL divergence across all GPUs
+                if self.is_multi_gpu:
+                    torch.distributed.all_reduce(kl_mean, op=torch.distributed.ReduceOp.SUM)
+                    kl_mean /= self.gpu_world_size
 
-                # Compute KL divergence and adapt the learning rate
-                if self.desired_kl is not None and self.schedule == "adaptive":
-                    with torch.inference_mode():
-                        kl = self.actor.get_kl_divergence(batch.old_distribution_params, distribution_params)  # type: ignore
-                        kl_mean = torch.mean(kl)
+                # Update the learning rate only on the main process
+                if self.gpu_global_rank == 0:
+                    kl_mean = kl_mean.item()
+                    if kl_mean > self.desired_kl * 2.0:
+                        self.learning_rate = max(1e-5, self.learning_rate / 1.5)
+                    elif kl_mean < self.desired_kl / 2.0 and kl_mean > 0.0:
+                        self.learning_rate = min(1e-2, self.learning_rate * 1.5)
 
-                        # Reduce the KL divergence across all GPUs
-                        if self.is_multi_gpu:
-                            torch.distributed.all_reduce(kl_mean, op=torch.distributed.ReduceOp.SUM)
-                            kl_mean /= self.gpu_world_size
+                # Update the learning rate for all GPUs
+                if self.is_multi_gpu:
+                    lr_tensor = torch.tensor(self.learning_rate, device=self.device)
+                    torch.distributed.broadcast(lr_tensor, src=0)
+                    self.learning_rate = lr_tensor.item()
 
-                        # Update the learning rate only on the main process
-                        if self.gpu_global_rank == 0:
-                            if kl_mean > self.desired_kl * 2.0:
-                                self.learning_rate = max(1e-5, self.learning_rate / 1.5)
-                            elif kl_mean < self.desired_kl / 2.0 and kl_mean > 0.0:
-                                self.learning_rate = min(1e-2, self.learning_rate * 1.5)
-
-                        # Update the learning rate for all GPUs
-                        if self.is_multi_gpu:
-                            lr_tensor = torch.tensor(self.learning_rate, device=self.device)
-                            torch.distributed.broadcast(lr_tensor, src=0)
-                            self.learning_rate = lr_tensor.item()
-
-                        # Update the learning rate for all parameter groups
-                        for param_group in self.optimizer.param_groups:
-                            param_group["lr"] = self.learning_rate
-
-                # Surrogate loss
-                ratio = torch.exp(actions_log_prob - batch.old_actions_log_prob.squeeze(-1))  # type: ignore
-                surrogate = -batch.advantages.squeeze(-1) * ratio  # type: ignore
-                surrogate_clipped = -batch.advantages.squeeze(-1) * torch.clamp(  # type: ignore
-                    ratio, 1.0 - self.clip_param, 1.0 + self.clip_param
-                )
-                surrogate_loss = torch.max(surrogate, surrogate_clipped).mean()
-
-                # Value function loss
-                if self.use_clipped_value_loss:
-                    value_clipped = batch.values + (values - batch.values).clamp(-self.clip_param, self.clip_param)
-                    value_losses = (values - batch.returns).pow(2)
-                    value_losses_clipped = (value_clipped - batch.returns).pow(2)
-                    value_loss = torch.max(value_losses, value_losses_clipped).mean()
-                else:
-                    value_loss = (batch.returns - values).pow(2).mean()
-
-                # Entropy loss
-                entropy_loss = -entropy.mean()
-
-                loss = surrogate_loss + self.value_loss_coef * value_loss + self.entropy_coef * entropy_loss
-                auxiliary_losses = (
-                    self.auxiliary_loss_fn(encoded_obs[:original_batch_size]) if self.auxiliary_loss_fn else {}
-                )
-                for auxiliary_loss in auxiliary_losses.values():
-                    loss = loss + auxiliary_loss
-
-                # RND loss
-                rnd_loss = (
-                    self.rnd.compute_loss(batch.observations[:original_batch_size], batch.masks)  # type: ignore
-                    if self.rnd
-                    else None
-                )
-
-                # Symmetry loss
-                if self.symmetry:
-                    symmetry_loss = self.symmetry.compute_loss(self.actor, batch, original_batch_size)
-                    if self.symmetry.use_mirror_loss:
-                        loss = loss + self.symmetry.mirror_loss_coeff * symmetry_loss
+                # Update the learning rate for all parameter groups
+                for param_group in self.optimizer.param_groups:
+                    param_group["lr"] = self.learning_rate
 
             # Compute the gradients for PPO
             self.optimizer.zero_grad()
@@ -348,17 +368,17 @@ class PPO:
                 self.rnd.optimizer.step()
 
             # Store the losses
-            mean_value_loss += value_loss.item()
-            mean_surrogate_loss += surrogate_loss.item()
-            mean_entropy_loss += entropy_loss.item()
+            mean_value_loss += value_loss.detach()
+            mean_surrogate_loss += surrogate_loss.detach()
+            mean_entropy_loss += entropy_loss.detach()
             for name, auxiliary_loss in auxiliary_losses.items():
-                mean_auxiliary_losses[name] = mean_auxiliary_losses.get(name, 0.0) + auxiliary_loss.item()
+                mean_auxiliary_losses[name] = mean_auxiliary_losses.get(name, 0.0) + auxiliary_loss.detach()
             # RND loss
             if mean_rnd_loss is not None:
-                mean_rnd_loss += rnd_loss.item()
+                mean_rnd_loss += rnd_loss.detach()
             # Symmetry loss
             if mean_symmetry_loss is not None:
-                mean_symmetry_loss += symmetry_loss.item()
+                mean_symmetry_loss += symmetry_loss.detach()
 
         # Update the normalizers
         obs = self.storage.observations.flatten(0, 1)
@@ -388,6 +408,13 @@ class PPO:
         if self.symmetry:
             loss_dict["symmetry"] = mean_symmetry_loss
         loss_dict.update({name: value / num_updates for name, value in mean_auxiliary_losses.items()})
+        # Transfer every loss to the host at once.
+        loss_dict = dict(
+            zip(
+                loss_dict,
+                torch.stack([torch.as_tensor(value, device=self.device) for value in loss_dict.values()]).tolist(),
+            )
+        )
 
         # Construct the stats dictionary
         stats_dict = {
